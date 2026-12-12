@@ -1,9 +1,13 @@
+"""Vitals API, Vercel version.
+
+Vercel may run several copies of this file at once, so every answer is checked
+against Firestore instead of trusting what one copy remembers.
+"""
 import json
 import math
 import os
 import threading
 import time
-from collections import deque
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
@@ -13,6 +17,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 BUFFER = 200  # how many recent docs per collection are kept in memory
 EPISODE_GAP_NS = 60 * 1_000_000_000  # after 60 s of silence, a repeated alert counts as new
+SYNC_EVERY_S = 1.5  # ask Firestore for new docs at most this often
+OVERLAP_NS = 5 * 1_000_000_000  # re-read the last 5 s: another copy may have saved a bit late
 _lock = threading.Lock()
 
 
@@ -32,6 +38,9 @@ class MemoryStore:
     def load_recent(self, col, n):
         return list(reversed(self.data.get(col, [])))[:n]
 
+    def load_since(self, col, ts_ns):
+        return [d for d in self.load_recent(col, BUFFER) if d["ts_ns"] > ts_ns]
+
 
 class FirestoreStore:
     def __init__(self):
@@ -40,7 +49,7 @@ class FirestoreStore:
 
         raw = os.getenv("FIREBASE_CREDENTIALS_JSON")
         if raw:
-            cred = credentials.Certificate(json.loads(raw))
+            cred = credentials.Certificate(json.loads(raw.strip().lstrip("\ufeff")))
         elif os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
             cred = credentials.ApplicationDefault()
         else:
@@ -51,25 +60,69 @@ class FirestoreStore:
         firebase_admin.initialize_app(cred)
         self.db = firestore.client()
         self._desc = firestore.Query.DESCENDING
+        self._filter = firestore.firestore.FieldFilter
 
     def add(self, col, doc):
         _, ref = self.db.collection(col).add(doc)
         return ref.id
 
-    def load_recent(self, col, n):
-        q = self.db.collection(col).order_by("ts_ns", direction=self._desc).limit(n)
+    def _read(self, query, n):
         out = []
-        for d in q.stream():
-            x = d.to_dict()
-            x["id"] = d.id
-            out.append(x)
+        for d in query.order_by("ts_ns", direction=self._desc).limit(n).stream(timeout=15):
+            out.append({**d.to_dict(), "id": d.id})
         return out
 
+    def load_recent(self, col, n):
+        return self._read(self.db.collection(col), n)
 
-store = MemoryStore() if os.getenv("STORE") == "memory" else FirestoreStore()
-COLLECTIONS = ("measurements", "analysis_results", "alerts")
-# newest first; loaded once at startup, then updated on every write
-cache = {c: deque(store.load_recent(c, BUFFER), maxlen=BUFFER) for c in COLLECTIONS}
+    def load_since(self, col, ts_ns):
+        newer = self.db.collection(col).where(filter=self._filter("ts_ns", ">", ts_ns))
+        return self._read(newer, BUFFER)
+
+
+store = None
+cache = {}  # collection -> docs, newest first
+_synced_at = {}  # collection -> when it was last checked against Firestore
+
+
+def get_store():
+    """Connect on first use, so a missing key gives a clear message, not a crash."""
+    global store
+    if store is None:
+        try:
+            store = MemoryStore() if os.getenv("STORE") == "memory" else FirestoreStore()
+        except Exception as e:
+            print(f"cannot connect to the database: {type(e).__name__}")
+            raise HTTPException(503, "database key is missing or not valid (FIREBASE_CREDENTIALS_JSON)")
+    return store
+
+
+def db_call(fn, *args):
+    try:
+        return fn(*args)
+    except Exception as e:  # network / permission / quota problem
+        print(f"database error: {type(e).__name__}: {e}")
+        raise HTTPException(503, f"database unavailable ({type(e).__name__})")
+
+
+def merge(col, docs):
+    by_id = {d["id"]: d for d in cache.get(col, [])}
+    by_id.update((d["id"], d) for d in docs)
+    cache[col] = sorted(by_id.values(), key=lambda d: d["ts_ns"], reverse=True)[:BUFFER]
+
+
+def sync(col, force=False):
+    """Bring in docs saved by other copies. Call it while holding _lock."""
+    # time.time(), not monotonic(): Vercel pauses idle copies and monotonic() may stop too
+    if not force and col in cache and 0 <= time.time() - _synced_at[col] < SYNC_EVERY_S:
+        return
+    db = get_store()
+    if cache.get(col):
+        docs = db_call(db.load_since, col, cache[col][0]["ts_ns"] - OVERLAP_NS)
+    else:
+        docs = db_call(db.load_recent, col, BUFFER)
+    merge(col, docs)
+    _synced_at[col] = time.time()
 
 
 def now():
@@ -77,13 +130,14 @@ def now():
 
 
 def save(col, doc):
-    """Write to Firestore first, then to the in-memory cache."""
-    doc = {**doc, "ts_ns": time.time_ns()}
-    try:
-        doc["id"] = store.add(col, doc)
-    except Exception as e:  # network / permission problem
-        raise HTTPException(503, f"database unavailable: {e}")
-    cache[col].appendleft(doc)
+    """Write to Firestore first, then to this copy's memory."""
+    last = newest(col)
+    # always later than the newest known doc, even if two saves land on the same clock tick
+    ts_ns = max(time.time_ns(), last["ts_ns"] + 1 if last else 0)
+    doc = {**doc, "ts_ns": ts_ns}
+    doc["id"] = db_call(get_store().add, col, doc)
+    if col in cache:
+        merge(col, [doc])
     return doc
 
 
@@ -92,7 +146,7 @@ def public(doc):
 
 
 def newest(col):
-    return cache[col][0] if cache[col] else None
+    return cache[col][0] if cache.get(col) else None
 
 
 def recent(doc):
@@ -162,6 +216,7 @@ def health():
 def post_measurement(m: Reading):
     ts = now()
     with _lock:
+        sync("measurements", force=True)
         prev = newest("measurements")
         saved = save("measurements", {**m.model_dump(), "created_at": ts})
         # One alert per episode: when the alert starts or its status changes,
@@ -181,6 +236,7 @@ def post_measurement(m: Reading):
 @app.get("/api/measurements/latest")
 def latest_measurement():
     with _lock:
+        sync("measurements")
         doc = newest("measurements")
         return public(doc) if doc else None
 
@@ -189,13 +245,15 @@ def latest_measurement():
 def list_measurements(limit: int = 60):
     limit = max(1, min(limit, BUFFER))
     with _lock:
-        return [public(d) for d in list(cache["measurements"])[:limit]]  # newest first
+        sync("measurements")
+        return [public(d) for d in cache["measurements"][:limit]]  # newest first
 
 
 @app.post("/api/analysis", status_code=201)
 def post_analysis(a: Analysis):
     ts = now()
     with _lock:
+        sync("analysis_results", force=True)
         prev = newest("analysis_results")
         saved = save("analysis_results", {**a.model_dump(), "created_at": ts})
         # Same idea: alert when the risk level becomes warning/critical, not every 5 s.
@@ -214,6 +272,7 @@ def post_analysis(a: Analysis):
 @app.get("/api/analysis/latest")
 def latest_analysis():
     with _lock:
+        sync("analysis_results")
         doc = newest("analysis_results")
         return public(doc) if doc else None
 
@@ -222,7 +281,5 @@ def latest_analysis():
 def list_alerts(limit: int = 50):
     limit = max(1, min(limit, BUFFER))
     with _lock:
-        return [public(d) for d in list(cache["alerts"])[:limit]]  # newest first
-
-
-    
+        sync("alerts")
+        return [public(d) for d in cache["alerts"][:limit]]  # newest first
